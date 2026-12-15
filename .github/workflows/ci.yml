@@ -50,34 +50,43 @@ jobs:
           if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then RANGE="$BASE..$GITHUB_SHA"; else RANGE="-1"; fi
           ./gitleaks git --redact --no-banner --log-opts="$RANGE" .
 
-  promote:
-    name: Promote to production
+  deploy:
+    name: Deploy to Cloudflare
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [verify, secrets]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
+    timeout-minutes: 10
     concurrency:
-      group: promote-production
+      group: deploy-production
       cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
-      - name: Fast-forward production
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      # Workers static assets (bsis.mingchen.dev); config in web/wrangler.jsonc.
+      # Needs the repo secret CLOUDFLARE_API_TOKEN (Workers Scripts: Edit, Workers Routes: Edit on mingchen.dev).
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_HIDE_BANNER: "true"
         run: |
-          if git rev-parse -q --verify origin/production >/dev/null; then
-            if git merge-base --is-ancestor "$GITHUB_SHA" origin/production; then echo "production already contains $GITHUB_SHA"; exit 0; fi
-            git merge-base --is-ancestor origin/production "$GITHUB_SHA" || { echo "::error::production has commits that are not on main; promote by hand"; exit 1; }
-          fi
-          git push origin "$GITHUB_SHA:refs/heads/production"
-          echo "Promoted \`${GITHUB_SHA::7}\` to production" >> "$GITHUB_STEP_SUMMARY"
+          npx --yes wrangler@4.173.1 deploy
+          echo "Deployed \`${GITHUB_SHA::7}\` to https://bsis.mingchen.dev" >> "$GITHUB_STEP_SUMMARY"
 
   notify:
     name: Notify failure
     if: failure() && github.event_name == 'push'
-    needs: [verify, secrets, promote]
+    needs: [verify, secrets, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -92,7 +101,7 @@ jobs:
                 --arg actor "$GITHUB_ACTOR" --arg url "$URL" \
             '{username: "mac-server-watchdog", allowed_mentions: {parse: []}, embeds: [{
                title: ("CI FAILED · " + $repo), url: $url, color: 15844367,
-               description: ("**Not deployed** — this commit was not promoted to production.\n`" + $sha + "` " + $msg),
+               description: ("**Not deployed** — CI or the Cloudflare deploy failed for this commit.\n`" + $sha + "` " + $msg),
                fields: [{name: "Author", value: $actor, inline: true}, {name: "Logs", value: ("[Open run](" + $url + ")"), inline: true}],
                footer: {text: "GitHub Actions · CI gate"}, timestamp: (now | todate)}]}' \
           | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK"
